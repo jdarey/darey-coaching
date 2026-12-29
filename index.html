@@ -3518,7 +3518,6 @@ const firebaseConfig = {
 
 let db = null;
 let firebaseReady = false;
-let unsubscribeTestimonials = null;
 let auth = null;
 
 try {
@@ -4326,6 +4325,130 @@ function updateAdminPanel() {
     body.innerHTML = html;
 }
 
+let testimonialsPollTimer = null;
+let testimonialsFetchPromise = null;
+let lastTestimonialsFetchAt = 0;
+
+function applyTestimonialsList(list) {
+    const nextApproved = [];
+    const nextPending = [];
+
+    list.forEach((data) => {
+        if (data.status === "approved") {
+            nextApproved.push(data);
+        } else if (data.status === "pending") {
+            nextPending.push(data);
+        }
+    });
+
+    approvedTestimonials = nextApproved;
+    pendingTestimonials = nextPending;
+
+    visibleReviewsCount = Math.min(
+        Math.max(visibleReviewsCount, REVIEWS_BATCH_SIZE),
+        Math.max(approvedTestimonials.length, REVIEWS_BATCH_SIZE)
+    );
+
+    if (selectedReviewIndex >= approvedTestimonials.length) {
+        selectedReviewIndex = 0;
+    }
+
+    const approvedSig = getTestimonialsSignature(approvedTestimonials);
+    if (approvedSig !== lastApprovedSignature) {
+        lastApprovedSignature = approvedSig;
+        renderPublicTestimonials();
+    }
+
+    const adminSig = `${approvedSig}__${getTestimonialsSignature(pendingTestimonials)}`;
+    if (adminSig !== lastAdminSignature) {
+        lastAdminSignature = adminSig;
+        if (isAdminMode || document.getElementById("adminPanel")?.classList.contains("open")) {
+            updateAdminPanel();
+        }
+    }
+}
+
+function decodeRestValue(value) {
+    if (!value) return null;
+    if ("stringValue" in value) return value.stringValue;
+    if ("integerValue" in value) return Number(value.integerValue);
+    if ("doubleValue" in value) return Number(value.doubleValue);
+    if ("booleanValue" in value) return value.booleanValue;
+    if ("timestampValue" in value) return value.timestampValue;
+    if ("nullValue" in value) return null;
+    if ("mapValue" in value) return decodeRestFields(value.mapValue.fields || {});
+    if ("arrayValue" in value) return (value.arrayValue.values || []).map(decodeRestValue);
+    return null;
+}
+
+function decodeRestFields(fields) {
+    const result = {};
+    Object.keys(fields || {}).forEach((key) => {
+        result[key] = decodeRestValue(fields[key]);
+    });
+    return result;
+}
+
+async function fetchTestimonialsViaRest() {
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents:runQuery?key=${firebaseConfig.apiKey}`;
+    const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            structuredQuery: {
+                from: [{ collectionId: "testimonials" }],
+                orderBy: [{ field: { fieldPath: "createdAt" }, direction: "DESCENDING" }]
+            }
+        })
+    });
+
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const rows = await res.json();
+    return rows
+        .filter((row) => row.document)
+        .map((row) => ({
+            id: row.document.name.split("/").pop(),
+            ...decodeRestFields(row.document.fields)
+        }));
+}
+
+function fetchTestimonials() {
+    if (!firebaseReady || !db) {
+        renderPublicTestimonials();
+        updateAdminPanel();
+        return Promise.resolve();
+    }
+
+    if (testimonialsFetchPromise) return testimonialsFetchPromise;
+
+    testimonialsFetchPromise = db
+        .collection("testimonials")
+        .orderBy("createdAt", "desc")
+        .get()
+        .then((snap) => {
+            lastTestimonialsFetchAt = Date.now();
+            applyTestimonialsList(snap.docs.map((doc) => ({ id: doc.id, ...doc.data() })));
+        })
+        .catch(async () => {
+            try {
+                const list = await fetchTestimonialsViaRest();
+                lastTestimonialsFetchAt = Date.now();
+                applyTestimonialsList(list);
+            } catch (e) {
+                if (!approvedTestimonials.length) {
+                    renderPublicTestimonials();
+                    updateAdminPanel();
+                }
+            }
+        })
+        .then(() => {
+            testimonialsFetchPromise = null;
+        });
+
+    return testimonialsFetchPromise;
+}
+
 function startFirebaseListener() {
     if (!firebaseReady || !db) {
         renderPublicTestimonials();
@@ -4333,63 +4456,19 @@ function startFirebaseListener() {
         return;
     }
 
-    if (unsubscribeTestimonials) {
-        unsubscribeTestimonials();
-    }
+    if (testimonialsPollTimer) clearInterval(testimonialsPollTimer);
 
-    unsubscribeTestimonials = db
-        .collection("testimonials")
-        .orderBy("createdAt", "desc")
-        .onSnapshot(
-            (snap) => {
-                const nextApproved = [];
-                const nextPending = [];
+    fetchTestimonials();
 
-                snap.forEach((doc) => {
-                    const data = {
-                        id: doc.id,
-                        ...doc.data()
-                    };
+    testimonialsPollTimer = setInterval(() => {
+        if (!document.hidden) fetchTestimonials();
+    }, 45000);
 
-                    if (data.status === "approved") {
-                        nextApproved.push(data);
-                    } else if (data.status === "pending") {
-                        nextPending.push(data);
-                    }
-                });
-
-                approvedTestimonials = nextApproved;
-                pendingTestimonials = nextPending;
-
-                visibleReviewsCount = Math.min(
-                    Math.max(visibleReviewsCount, REVIEWS_BATCH_SIZE),
-                    Math.max(approvedTestimonials.length, REVIEWS_BATCH_SIZE)
-                );
-
-                if (selectedReviewIndex >= approvedTestimonials.length) {
-                    selectedReviewIndex = 0;
-                }
-
-                const approvedSig = getTestimonialsSignature(approvedTestimonials);
-                if (approvedSig !== lastApprovedSignature) {
-                    lastApprovedSignature = approvedSig;
-                    renderPublicTestimonials();
-                }
-
-                const adminSig = `${approvedSig}__${getTestimonialsSignature(pendingTestimonials)}`;
-                if (adminSig !== lastAdminSignature) {
-                    lastAdminSignature = adminSig;
-                    if (isAdminMode || document.getElementById("adminPanel")?.classList.contains("open")) {
-                        updateAdminPanel();
-                    }
-                }
-            },
-            (error) => {
-
-                renderPublicTestimonials();
-                updateAdminPanel();
-            }
-        );
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && Date.now() - lastTestimonialsFetchAt > 45000) {
+            fetchTestimonials();
+        }
+    });
 }
 
 async function submitTestimonialToFirebase(data) {
@@ -4507,6 +4586,7 @@ window.approveTestimonial = async function(docId, studentNick) {
         const ok = await updateTestimonialStatus(docId, "approved");
         if (ok) {
             await logAudit('approve_testimonial', { id: docId, nick: studentNick });
+            await fetchTestimonials();
             showToast(`✓ Zatwierdzono: ${studentNick}`, 'success');
         }
     }
@@ -4518,6 +4598,7 @@ window.rejectTestimonial = async function(docId, studentNick) {
         const ok = await deleteTestimonialFromFirebase(docId);
         if (ok) {
             await logAudit('reject_testimonial', { id: docId, nick: studentNick });
+            await fetchTestimonials();
             showToast('🗑️ Odrzucono opinię', 'error');
         }
     }
@@ -4529,6 +4610,7 @@ window.deleteApprovedTestimonial = async function(docId, studentNick) {
         const ok = await deleteTestimonialFromFirebase(docId);
         if (ok) {
             await logAudit('delete_testimonial', { id: docId, nick: studentNick });
+            await fetchTestimonials();
             showToast('🗑️ Usunięto z bazy', 'error');
         }
     }
@@ -5432,7 +5514,9 @@ if (adminBody) {
 const adminRefreshBtn = document.getElementById("adminRefreshBtn");
 
 if (adminRefreshBtn) {
-    adminRefreshBtn.addEventListener("click", () => {
+    adminRefreshBtn.addEventListener("click", async () => {
+        updateAdminPanel();
+        await fetchTestimonials();
         updateAdminPanel();
         showToast('Odświeżono', 'info');
         resetStealthTimer();

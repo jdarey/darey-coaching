@@ -4773,23 +4773,13 @@ function initPremium3D() {
         card.dataset.premium3dInit = "1";
 
         let rafId = 0;
+        let hovering = false;
         let lastClientX = 0;
         let lastClientY = 0;
-        let rotXTo = null;
-        let rotYTo = null;
-        let yTo = null;
-
-        const ensureQuickTweens = () => {
-            if (!hasGsap || rotXTo) return;
-            gsap.set(card, { transformPerspective: 1200, transformOrigin: "center" });
-            rotXTo = gsap.quickTo(card, "rotationX", { duration: 0.32, ease: "power3.out" });
-            rotYTo = gsap.quickTo(card, "rotationY", { duration: 0.32, ease: "power3.out" });
-            yTo = gsap.quickTo(card, "y", { duration: 0.32, ease: "power3.out" });
-        };
+        const current = { rx: 0, ry: 0, y: 0 };
 
         const updateCardTilt = () => {
             rafId = 0;
-            ensureQuickTweens();
             const rect = card.getBoundingClientRect();
             if (!rect.width || !rect.height) return;
 
@@ -4799,43 +4789,43 @@ function initPremium3D() {
             card.style.setProperty("--mouse-x", `${x}px`);
             card.style.setProperty("--mouse-y", `${y}px`);
 
-            if (rotXTo && rotYTo && yTo) {
-                const rx = ((y - rect.height / 2) / rect.height) * -5;
-                const ry = ((x - rect.width / 2) / rect.width) * 5;
-                rotXTo(rx);
-                rotYTo(ry);
-                yTo(-4);
+            const targetRx = hovering ? ((y - rect.height / 2) / rect.height) * -5 : 0;
+            const targetRy = hovering ? ((x - rect.width / 2) / rect.width) * 5 : 0;
+            const targetY = hovering ? -4 : 0;
+
+            current.rx += (targetRx - current.rx) * 0.22;
+            current.ry += (targetRy - current.ry) * 0.22;
+            current.y += (targetY - current.y) * 0.22;
+
+            const settled = !hovering && Math.abs(current.rx) < 0.01 && Math.abs(current.ry) < 0.01 && Math.abs(current.y) < 0.01;
+
+            if (settled) {
+                current.rx = 0;
+                current.ry = 0;
+                current.y = 0;
+                card.style.transform = "";
+                return;
             }
+
+            card.style.transform = `perspective(1200px) rotateX(${current.rx.toFixed(3)}deg) rotateY(${current.ry.toFixed(3)}deg) translate3d(0, ${current.y.toFixed(2)}px, 0)`;
+            rafId = requestAnimationFrame(updateCardTilt);
+        };
+
+        const scheduleTilt = () => {
+            if (!rafId) rafId = requestAnimationFrame(updateCardTilt);
         };
 
         card.addEventListener("pointermove", (e) => {
             if (e.pointerType && e.pointerType !== "mouse") return;
             lastClientX = e.clientX;
             lastClientY = e.clientY;
-            if (!rafId) rafId = requestAnimationFrame(updateCardTilt);
+            hovering = true;
+            scheduleTilt();
         }, { passive: true });
 
         card.addEventListener("mouseleave", () => {
-            if (rafId) {
-                cancelAnimationFrame(rafId);
-                rafId = 0;
-            }
-            if (hasGsap) {
-                const restY = card.classList.contains("active") ? -4 : 0;
-                gsap.to(card, {
-                    rotationX: 0,
-                    rotationY: 0,
-                    y: restY,
-                    duration: 0.55,
-                    ease: "power3.out",
-                    overwrite: "auto",
-                    onComplete: () => {
-                        if (!card.matches(":hover")) {
-                            gsap.set(card, { clearProps: "transform" });
-                        }
-                    }
-                });
-            }
+            hovering = false;
+            scheduleTilt();
         });
     });
 }
@@ -5144,10 +5134,6 @@ discordTag?.addEventListener("click", async () => {
     playClickSound();
 
     if (hasGsap) {
-        gsap.timeline()
-            .to(discordTag, { y: -2, duration: 0.12, ease: "power2.out" })
-            .to(discordTag, { y: 0, duration: 0.18, ease: "power2.inOut" });
-
         gsap.fromTo(
             discordTag,
             { boxShadow: "0 0 0px rgba(255,255,255,0)" },
